@@ -1,0 +1,144 @@
+// ============================================================================
+// firestore.rules
+//
+// Reprend le brouillon fourni (firestore_rules.draft) en le complétant pour
+// couvrir exactement les actions implémentées dans src/context/DataContext.tsx :
+//   - un agent peut annuler (ANNULE) son propre colis SORTANT tant qu'il est
+//     encore EN_ATTENTE, et marquer LIVRE un colis ENTRANT qui lui est destiné ;
+//   - le suivi public (/track) doit pouvoir lire UN colis par son ID sans être
+//     connecté (mais jamais lister toute la collection) ;
+//   - un admin peut activer/désactiver un compte (champ `active`).
+//
+// À FAIRE avant déploiement (`firebase deploy --only firestore:rules`) :
+//   1. Mettre en place le Custom Claim `role` via la Cloud Function
+//      `createUserAccount` (voir /functions/src/index.ts) — sans ça,
+//      request.auth.token.role est toujours vide et personne n'a de droits.
+//   2. Tester avec l'émulateur (firebase emulators:start) et son
+//      "Rules Playground" avant toute mise en production.
+// ============================================================================
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function role() {
+      return request.auth.token.role;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && role() == 'ADMIN';
+    }
+
+    function isOperator() {
+      return isSignedIn() && role() == 'OPERATOR';
+    }
+
+    function isAgent() {
+      return isSignedIn() && role() == 'AGENT';
+    }
+
+    function isLivreur() {
+      return isSignedIn() && role() == 'LIVREUR';
+    }
+
+    // Coûte une lecture supplémentaire par requête ; si cela devient un
+    // problème de coût/latence, migrer ce contrôle vers un Custom Claim
+    // mis à jour par une Cloud Function au moment du toggle `active`.
+    function isActive() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true;
+    }
+
+    // ------------------------------------------------------------------
+    // users
+    // ------------------------------------------------------------------
+    match /users/{uid} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin();
+      // Pas de suppression dure : on désactive via `active` pour préserver
+      // les références (agentId, livreurId...) dans les colis déjà créés.
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // parcels — coeur de l'application
+    // ------------------------------------------------------------------
+    match /parcels/{parcelId} {
+      // Lecture normale : réservée aux utilisateurs connectés.
+      allow list: if isSignedIn();
+      // Lecture unitaire : aussi ouverte au public, pour /track (portail de
+      // suivi sans connexion). Un visiteur doit connaître l'ID exact du
+      // document — il ne peut jamais lister/parcourir la collection.
+      allow get: if true;
+
+      // Création : agent actif créant un colis SORTANT pour son propre
+      // magasin, ou admin/opérateur créant un colis ENTRANT (import).
+      allow create: if isAdmin() || isOperator() ||
+        (isAgent() && isActive()
+          && request.resource.data.direction == 'SORTANT'
+          && request.resource.data.agentId == request.auth.uid);
+
+      // Mise à jour : admin/opérateur toujours autorisés (validation,
+      // correction, création d'import géré via `create` ci-dessus).
+      // Un livreur actif peut mettre à jour un colis déjà assigné à lui,
+      // ou encore libre (prise en charge / collecte).
+      // Un agent actif peut UNIQUEMENT : annuler son propre colis SORTANT
+      // encore EN_ATTENTE, ou livrer au client final un colis ENTRANT qui
+      // lui est destiné.
+      allow update: if isAdmin() || isOperator() ||
+        (isLivreur() && isActive() &&
+          (resource.data.livreurId == request.auth.uid || resource.data.livreurId == null)) ||
+        (isAgent() && isActive() && resource.data.agentId == request.auth.uid &&
+          ((resource.data.direction == 'SORTANT' && resource.data.status == 'EN_ATTENTE'
+            && request.resource.data.status == 'ANNULE') ||
+           (resource.data.direction == 'ENTRANT'
+            && request.resource.data.status == 'LIVRE')));
+
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // expenses — frais réseau, réservé à l'administration
+    // ------------------------------------------------------------------
+    match /expenses/{expenseId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // remittances — déclarations de reversement (agent/livreur -> siège)
+    // ------------------------------------------------------------------
+    match /remittances/{remittanceId} {
+      allow read: if isAdmin() || isOperator() ||
+        (isSignedIn() && resource.data.fromUserId == request.auth.uid);
+
+      allow create: if (isAgent() || isLivreur()) && isActive()
+        && request.resource.data.fromUserId == request.auth.uid
+        && request.resource.data.status == 'PENDING';
+
+      allow update: if isAdmin() || isOperator();
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // manifests — manifestes douaniers, réservé à l'administration
+    // ------------------------------------------------------------------
+    match /manifests/{manifestId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // auditLogs — journal d'audit, append-only
+    // ------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn() && isActive() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}
